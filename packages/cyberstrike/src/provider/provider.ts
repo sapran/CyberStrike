@@ -26,7 +26,7 @@ import { createAnthropicSubscriptionModel, SUBSCRIPTION_BETAS, AGENT_SDK_PREFIX 
 // Only the type-only imports and createGitLab (referenced via `typeof` below)
 // are still needed directly here.
 import type { AmazonBedrockProviderSettings } from "@ai-sdk/amazon-bedrock"
-import type { LanguageModelV2 } from "@openrouter/ai-sdk-provider"
+import type { LanguageModelV3 } from "@openrouter/ai-sdk-provider"
 import { createGitLab, VERSION as GITLAB_PROVIDER_VERSION } from "@gitlab/gitlab-ai-provider"
 import { BUNDLED_PROVIDERS } from "./bundled-providers"
 import { ProviderTransform } from "./transform"
@@ -98,7 +98,7 @@ export namespace Provider {
 
       if (explicitOAT || oauthSubscription) {
         // Subscription path: use the OFFICIAL @anthropic-ai/sdk (via a custom
-        // LanguageModelV2) instead of @ai-sdk/anthropic — byte-identical to the
+        // LanguageModelV3) instead of @ai-sdk/anthropic — byte-identical to the
         // genuine client (real x-stainless signature, ?beta=true, AGENT_SDK_PREFIX
         // system[0], Bearer OAuth). Resolve the account UUID once (from the OAuth
         // profile) for metadata.user_id parity; non-fatal if it fails.
@@ -245,7 +245,14 @@ export namespace Provider {
         process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI || process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI,
       )
 
-      if (!profile && !awsAccessKeyId && !awsBearerToken && !awsWebIdentityTokenFile && !containerCreds)
+      if (
+        !profile &&
+        !awsAccessKeyId &&
+        !awsBearerToken &&
+        !awsWebIdentityTokenFile &&
+        !containerCreds &&
+        !providerConfig
+      )
         return { autoload: false }
 
       const providerOptions: AmazonBedrockProviderSettings = {
@@ -255,12 +262,15 @@ export namespace Provider {
       // Only use credential chain if no bearer token exists
       // Bearer token takes precedence over credential chain (profiles, access keys, IAM roles, web identity tokens)
       if (!awsBearerToken) {
-        const { fromNodeProviderChain } = await import(await BunProc.install("@aws-sdk/credential-providers"))
-
-        // Build credential provider options (only pass profile if specified)
         const credentialProviderOptions = profile ? { profile } : {}
-
-        providerOptions.credentialProvider = fromNodeProviderChain(credentialProviderOptions)
+        try {
+          const { fromNodeProviderChain } = await import(await BunProc.install("@aws-sdk/credential-providers"))
+          providerOptions.credentialProvider = fromNodeProviderChain(credentialProviderOptions)
+        } catch {
+          log.warn("fromNodeProviderChain failed, falling back to IMDS")
+          const { fromInstanceMetadata } = await import(await BunProc.install("@aws-sdk/credential-provider-imds"))
+          providerOptions.credentialProvider = fromInstanceMetadata()
+        }
       }
 
       // Add custom endpoint if specified (endpoint takes precedence over baseURL)
@@ -365,7 +375,7 @@ export namespace Provider {
         options: {
           headers: {
             "HTTP-Referer": "https://cyberstrike.io/",
-            "X-Title": "cyberstrike",
+            "X-Title": "CyberStrike",
           },
         },
       }
@@ -376,20 +386,28 @@ export namespace Provider {
         options: {
           headers: {
             "http-referer": "https://cyberstrike.io/",
-            "x-title": "cyberstrike",
+            "x-title": "CyberStrike",
           },
         },
       }
     },
     "google-vertex": async () => {
-      const project = Env.get("GOOGLE_CLOUD_PROJECT") ?? Env.get("GCP_PROJECT") ?? Env.get("GCLOUD_PROJECT")
-      const location = Env.get("GOOGLE_CLOUD_LOCATION") ?? Env.get("VERTEX_LOCATION") ?? "us-east5"
-      const autoload = Boolean(project)
-      if (!autoload) return { autoload: false }
+      const project =
+        Env.get("GOOGLE_CLOUD_PROJECT") ??
+        Env.get("GCP_PROJECT") ??
+        Env.get("GCLOUD_PROJECT") ??
+        Env.get("GOOGLE_VERTEX_PROJECT")
+      const location =
+        Env.get("GOOGLE_CLOUD_LOCATION") ??
+        Env.get("VERTEX_LOCATION") ??
+        Env.get("GOOGLE_VERTEX_LOCATION") ??
+        "us-east5"
+      const hasCredentials = Boolean(Env.get("GOOGLE_APPLICATION_CREDENTIALS"))
+      if (!project && !hasCredentials) return { autoload: false }
       return {
         autoload: true,
         options: {
-          project,
+          ...(project && { project }),
           location,
         },
         async getModel(sdk: any, modelID: string) {
@@ -399,10 +417,15 @@ export namespace Provider {
       }
     },
     "google-vertex-anthropic": async () => {
-      const project = Env.get("GOOGLE_CLOUD_PROJECT") ?? Env.get("GCP_PROJECT") ?? Env.get("GCLOUD_PROJECT")
-      const location = Env.get("GOOGLE_CLOUD_LOCATION") ?? Env.get("VERTEX_LOCATION") ?? "global"
-      const autoload = Boolean(project)
-      if (!autoload) return { autoload: false }
+      const project =
+        Env.get("GOOGLE_CLOUD_PROJECT") ??
+        Env.get("GCP_PROJECT") ??
+        Env.get("GCLOUD_PROJECT") ??
+        Env.get("GOOGLE_VERTEX_PROJECT")
+      const location =
+        Env.get("GOOGLE_CLOUD_LOCATION") ?? Env.get("VERTEX_LOCATION") ?? Env.get("GOOGLE_VERTEX_LOCATION") ?? "global"
+      const hasCredentials = Boolean(Env.get("GOOGLE_APPLICATION_CREDENTIALS"))
+      if (!project && !hasCredentials) return { autoload: false }
       // Continental multi-regions (eu, us) require Regional Endpoint Platform domains
       const baseURL =
         project && (location === "eu" || location === "us")
@@ -411,7 +434,7 @@ export namespace Provider {
       return {
         autoload: true,
         options: {
-          project,
+          ...(project && { project }),
           location,
           ...(baseURL && { baseURL }),
         },
@@ -773,7 +796,7 @@ export namespace Provider {
     }
 
     const providers: { [providerID: string]: Info } = {}
-    const languages = new Map<string, LanguageModelV2>()
+    const languages = new Map<string, LanguageModelV3>()
     const modelLoaders: {
       [providerID: string]: CustomModelLoader
     } = {}
@@ -1012,7 +1035,7 @@ export namespace Provider {
         if (modelID === "gpt-5-chat-latest" || (providerID === "openrouter" && modelID === "openai/gpt-5-chat"))
           delete provider.models[modelID]
         if (model.status === "alpha" && !Flag.CYBERSTRIKE_ENABLE_EXPERIMENTAL_MODELS) delete provider.models[modelID]
-        if (model.status === "deprecated") delete provider.models[modelID]
+        // deprecated models are kept visible/selectable (no longer filtered out)
         if (
           (configProvider?.blacklist && configProvider.blacklist.includes(modelID)) ||
           (configProvider?.whitelist && !configProvider.whitelist.includes(modelID))
@@ -1061,7 +1084,10 @@ export namespace Provider {
       const provider = s.providers[model.providerID]
       const options = { ...provider.options }
 
-      if (model.api.npm.includes("@ai-sdk/openai-compatible") && options["includeUsage"] !== false) {
+      if (
+        (model.api.npm.includes("@ai-sdk/openai-compatible") || model.api.npm === "@ai-sdk/github-copilot") &&
+        options["includeUsage"] !== false
+      ) {
         options["includeUsage"] = true
       }
 
@@ -1180,7 +1206,7 @@ export namespace Provider {
     return info
   }
 
-  export async function getLanguage(model: Model): Promise<LanguageModelV2> {
+  export async function getLanguage(model: Model): Promise<LanguageModelV3> {
     const s = await state()
     const key = `${model.providerID}/${model.id}`
     if (s.models.has(key)) return s.models.get(key)!
@@ -1224,6 +1250,7 @@ export namespace Provider {
     anthropicUserId?: string
     anthropicSystemPrefix?: string
     copilotToken?: string
+    copilotEnterpriseDomain?: string
   }> {
     const s = await state()
     const provider = s.providers[model.providerID]
@@ -1273,13 +1300,15 @@ export namespace Provider {
       if (auth?.type === "oauth" && auth.refresh) {
         // Enterprise deployments route through copilot-api.{domain}
         let baseURL = options["baseURL"] as string | undefined
+        let enterpriseDomain: string | undefined
         if (auth.enterpriseUrl) {
-          const domain = auth.enterpriseUrl.replace(/^https?:\/\//, "").replace(/\/$/, "")
-          baseURL = `https://copilot-api.${domain}`
+          enterpriseDomain = auth.enterpriseUrl.replace(/^https?:\/\//, "").replace(/\/$/, "")
+          baseURL = `https://copilot-api.${enterpriseDomain}`
         }
         return {
           npm: model.api.npm,
           copilotToken: auth.refresh,
+          copilotEnterpriseDomain: enterpriseDomain,
           baseURL,
           modelApiId: model.api.id,
           headers: mergedHeaders,
@@ -1320,6 +1349,15 @@ export namespace Provider {
       const parsed = parseModel(cfg.small_model)
       return getModel(parsed.providerID, parsed.modelID)
     }
+
+    // GitHub Copilot's model catalog is static (models.dev), not the user's live
+    // entitlements — a hardcoded small model like gpt-5-mini may not be enabled
+    // on their plan (common on GitHub Enterprise), so the background summarize/
+    // title task loops on "the model is not supported". With no small_model
+    // configured, defer to the caller's main model (which the user is already
+    // using, hence entitled). Copilot is subscription-billed, so a separate
+    // small model saves nothing here anyway.
+    if (providerID.startsWith("github-copilot")) return undefined
 
     const provider = await state().then((state) => state.providers[providerID])
     if (provider) {
@@ -1422,6 +1460,27 @@ export namespace Provider {
       providerID: providerID,
       modelID: rest.join("/"),
     }
+  }
+
+  // Persist the user's selected model as most-recent so defaultModel() — and everything that falls
+  // through to it (HackBrowser, the navigator, compaction, the idle watchdog) — resolves it. The web
+  // and desktop UI keep their model choice client-side and, unlike the TUI (cli/cmd/tui/context/local
+  // writes this same file), never told the server. That left state/model.json empty on a web-only
+  // appliance, so defaultModel() picked the provider's catalog default (e.g. the expensive
+  // deepseek-v4-pro). The app now calls this on every selection so both surfaces behave the same.
+  export async function recordModel(providerID: string, modelID: string) {
+    const file = Bun.file(path.join(Global.Path.state, "model.json"))
+    const prev = (await file.json().catch(() => ({}))) as {
+      recent?: { providerID: string; modelID: string }[]
+      favorite?: unknown[]
+      variant?: Record<string, string | undefined>
+    }
+    const recent = (prev.recent ?? []).filter((e) => e.providerID !== providerID || e.modelID !== modelID)
+    recent.unshift({ providerID, modelID })
+    await Bun.write(
+      file,
+      JSON.stringify({ recent: recent.slice(0, 50), favorite: prev.favorite ?? [], variant: prev.variant ?? {} }),
+    )
   }
 
   export const ModelNotFoundError = NamedError.create(

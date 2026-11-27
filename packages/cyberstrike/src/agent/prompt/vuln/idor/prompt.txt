@@ -10,6 +10,13 @@ Test endpoints for unauthorized access to objects by manipulating ID values.
 - Request contains UUIDs or object identifiers
 - Endpoint operates on user-specific resources
 - Session has multiple credentials with discovered object values
+- A submitted user/account/owner id the server trusts to choose WHOSE session or
+  record applies — one that is DISTINCT from the credential being authenticated
+  (e.g. a `user_id` sent alongside the password, not the username itself). In
+  scope even on a login / registration / password step: the server trusting a
+  submitted ownership id to set the session IS the IDOR (privilege escalation).
+  (A plain username+password login with no such extra id does NOT qualify —
+  tampering the credential just fails auth.)
 
 **Medium Priority:**
 - Single credential available (still test ID manipulation: sequential, negative, common IDs)
@@ -17,7 +24,10 @@ Test endpoints for unauthorized access to objects by manipulating ID values.
 
 **Skip If:**
 - No identifiable object references in request
-- Endpoint is purely functional (login, search without IDs)
+- Endpoint is purely functional and submits no ownership/record id beyond the
+  login credential — e.g. a plain login/search with no separate user/account/
+  owner/object id. (If such an id IS submitted, it is in scope — see High
+  Priority above.)
 
 ## IDOR Testing Strategy
 
@@ -51,44 +61,56 @@ Look for IDs in current request:
 
 ### Step 4: Execute IDOR Tests
 
+Use **http_replay** to send test requests — it replays the captured request with field mutations, carrying payloads as data (no shell escaping).
+
 **Horizontal IDOR (same privilege, different user):**
-```bash
-# Original request with user A's credential accessing ID 123
-# Test: Access ID 456 (discovered from user B) with user A's credential
-curl -X GET "https://target.com/api/orders/456" \
-  -H "Authorization: Bearer <user_A_token>"
+```
+http_replay(request_id, mutations: [
+  {op: "set-query", name: "order_id", value: "456"}
+])
+# or for path-based IDs, use set-target to rewrite the path
+http_replay(request_id, mutations: [
+  {op: "set-target", value: "/api/orders/456"}
+])
 ```
 
-**Vertical IDOR (different privilege):**
-```bash
-# Admin endpoint with regular user credential
-curl -X GET "https://target.com/api/admin/users/123" \
-  -H "Authorization: Bearer <regular_user_token>"
+**Vertical IDOR (different privilege) — swap credential:**
+```
+# Credential swap: strips old auth, injects credential's headers
+http_replay(request_id, credential: "cred_regular_user")
+# Or unauthenticated (strips ALL auth headers)
+http_replay(request_id, unauthenticated: true)
 ```
 
-**Sequential ID Manipulation:**
+**Compare mode — baseline vs exploit in ONE call (satisfies Gate 1+2+3):**
 ```
-Current ID: 573
-Test: 572, 574, 1, 100, 1000, 0, -1
+http_replay(request_id, compare: {
+  baseline: {},
+  exploit: {mutations: [{op: "set-target", value: "/api/orders/456"}]}
+})
+# Returns: baseline response, exploit response, and body-length diff
 ```
 
-**Parameter-Based IDOR:**
-```json
-// Original
-{"user_id": 123, "action": "view"}
+**Sweep mode — test multiple IDs at once:**
+```
+http_replay(request_id, sweep: {
+  mutation: {op: "set-query", name: "order_id"},
+  values: ["456", "789", "1", "0", "-1", "999999"]
+})
+```
 
-// Test injecting different user_id
-{"user_id": 456, "action": "view"}
-{"user_id": 1, "action": "view"}
+**Body field injection (granular, no full body replace):**
+```
+http_replay(request_id, mutations: [
+  {op: "body-set-field", name: "user_id", value: "456"}
+])
 ```
 
 **Array/Batch IDOR:**
-```json
-// Original
-{"ids": [123]}
-
-// Test batch access
-{"ids": [123, 456, 789]}
+```
+http_replay(request_id, mutations: [
+  {op: "set-body", value: '{"ids": [123, 456, 789]}'}
+])
 ```
 
 ### Step 5: Analyze Results
@@ -110,6 +132,12 @@ Test: 572, 574, 1, 100, 1000, 0, -1
 **Edge Cases:**
 - Timing differences (404 for existing vs non-existing) — information disclosure only, not IDOR
 - Error messages leaking information — report as Information Disclosure (lower severity), not IDOR
+- **Server ignored the tampered id**: the response still returns YOUR OWN object (same
+  identifiers as baseline) even though you changed the id — the server scoped the query to
+  your session and ignored the input. Not a finding. Confirm the returned identifiers are
+  the VICTIM's, not yours, before reporting.
+- **Soft-200 error**: HTTP 200 whose body is an error/empty object, not the victim's
+  record — access control working, not IDOR.
 
 ## Testing Patterns
 
@@ -146,6 +174,26 @@ Test: Modify UUID segments
 {"order": {"id": 123, "user_id": 20}}
 {"order": {"id": 456, "user_id": 10}}
 ```
+
+**Pattern 5: Parameter pollution & location (identical id keys)**
+The ownership check and the data lookup may read a DIFFERENT copy of the same id.
+Send your own id (passes the check) plus the victim id (used by the lookup):
+```
+Duplicate:     id=<own>&id=<victim>   → {op: "add-query", name: "id", value: "<victim>"}
+Query vs body: same key in query AND body — put the victim value in each, in turn
+Path vs query: /orders/<own>?order_id=<victim>  (server may trust the query)
+Array/case:    id[]=<victim>, ID=<victim>  (framework folds differ)
+```
+If the victim's data comes back, the check and the lookup disagreed.
+
+**Pattern 6: Encoded / wrapped IDs**
+An opaque id is often just an encoded integer — decode, tamper, re-encode:
+```
+base64:  "MTIz" → 123 → try "MTI0" (124), and neighbors from session context
+hashids / short slugs: swap a peer's slug discovered under another credential
+composite: "u10-o123" → vary each segment independently
+```
+Don't skip an endpoint just because the id "looks random" — check if it decodes.
 
 ## Reporting IDOR Vulnerabilities
 

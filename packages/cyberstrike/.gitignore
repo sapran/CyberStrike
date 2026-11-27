@@ -3,7 +3,8 @@ dist
 gen
 app.log
 src/provider/models-snapshot.ts
-cookies.txt
+src/poster/fonts-embedded.ts
+cookies*.txt
 headers.txt
 jq
 postman/

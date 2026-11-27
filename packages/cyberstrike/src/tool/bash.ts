@@ -19,6 +19,23 @@ import { Truncate } from "./truncation"
 import { Plugin } from "@/plugin"
 
 const MAX_METADATA_LENGTH = 30_000
+
+// Detect binary content in a buffer by checking for high density of
+// non-printable bytes. Printable = ASCII 0x20-0x7E, tab, newline, CR, ESC
+// (for ANSI colors). If >30% of bytes are non-printable, treat as binary.
+function isBinaryBuffer(buf: Buffer): boolean {
+  if (buf.length === 0) return false
+  let nonPrintable = 0
+  for (let i = 0; i < buf.length; i++) {
+    const b = buf[i]
+    if (b >= 0x20 && b <= 0x7e) continue
+    if (b === 0x09 || b === 0x0a || b === 0x0d || b === 0x1b) continue
+    if (b >= 0xc0) continue // UTF-8 lead bytes
+    if (b >= 0x80 && b <= 0xbf) continue // UTF-8 continuation
+    nonPrintable++
+  }
+  return nonPrintable / buf.length > 0.3
+}
 const DEFAULT_TIMEOUT = Flag.CYBERSTRIKE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS || 2 * 60 * 1000
 
 export const log = Log.create({ service: "bash-tool" })
@@ -51,7 +68,11 @@ const parser = lazy(async () => {
   return p
 })
 
-// TODO: we may wanna rename this tool so it works better on other shells
+function bashLike(shell: string): boolean {
+  const base = path.basename(shell).toLowerCase().replace(/\.exe$/, "")
+  return ["bash", "sh", "zsh", "dash", "ash", "ksh"].includes(base)
+}
+
 export const BashTool = Tool.define("bash", async () => {
   const shell = Shell.acceptable()
   log.info("bash tool using shell", { shell })
@@ -81,66 +102,73 @@ export const BashTool = Tool.define("bash", async () => {
         throw new Error(`Invalid timeout value: ${params.timeout}. Timeout must be a positive number.`)
       }
       const timeout = params.timeout ?? DEFAULT_TIMEOUT
-      const tree = await parser().then((p) => p.parse(params.command))
-      if (!tree) {
-        throw new Error("Failed to parse command")
-      }
       const directories = new Set<string>()
       if (!Instance.containsPath(cwd)) directories.add(cwd)
       const patterns = new Set<string>()
       const always = new Set<string>()
 
-      for (const node of tree.rootNode.descendantsOfType("command")) {
-        if (!node) continue
-
-        // Get full command text including redirects if present
-        let commandText = node.parent?.type === "redirected_statement" ? node.parent.text : node.text
-
-        const command = []
-        for (let i = 0; i < node.childCount; i++) {
-          const child = node.child(i)
-          if (!child) continue
-          if (
-            child.type !== "command_name" &&
-            child.type !== "word" &&
-            child.type !== "string" &&
-            child.type !== "raw_string" &&
-            child.type !== "concatenation"
-          ) {
-            continue
-          }
-          command.push(child.text)
+      if (bashLike(shell)) {
+        const tree = await parser().then((p) => p.parse(params.command))
+        if (!tree) {
+          throw new Error("Failed to parse command")
         }
 
-        // not an exhaustive list, but covers most common cases
-        if (["cd", "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "cat"].includes(command[0])) {
-          for (const arg of command.slice(1)) {
-            if (arg.startsWith("-") || (command[0] === "chmod" && arg.startsWith("+"))) continue
-            const resolved = await $`realpath ${arg}`
-              .cwd(cwd)
-              .quiet()
-              .nothrow()
-              .text()
-              .then((x) => x.trim())
-            log.info("resolved path", { arg, resolved })
-            if (resolved) {
-              // Git Bash on Windows returns Unix-style paths like /c/Users/...
-              const normalized =
-                process.platform === "win32" && resolved.match(/^\/[a-z]\//)
-                  ? resolved.replace(/^\/([a-z])\//, (_, drive) => `${drive.toUpperCase()}:\\`).replace(/\//g, "\\")
-                  : resolved
-              if (!Instance.containsPath(normalized)) {
-                const dir = (await Filesystem.isDir(normalized)) ? normalized : path.dirname(normalized)
-                directories.add(dir)
+        for (const node of tree.rootNode.descendantsOfType("command")) {
+          if (!node) continue
+
+          let commandText = node.parent?.type === "redirected_statement" ? node.parent.text : node.text
+
+          const command = []
+          for (let i = 0; i < node.childCount; i++) {
+            const child = node.child(i)
+            if (!child) continue
+            if (
+              child.type !== "command_name" &&
+              child.type !== "word" &&
+              child.type !== "string" &&
+              child.type !== "raw_string" &&
+              child.type !== "concatenation"
+            ) {
+              continue
+            }
+            command.push(child.text)
+          }
+
+          if (["cd", "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "cat"].includes(command[0])) {
+            for (const arg of command.slice(1)) {
+              if (arg.startsWith("-") || (command[0] === "chmod" && arg.startsWith("+"))) continue
+              const resolved = await $`realpath ${arg}`
+                .cwd(cwd)
+                .quiet()
+                .nothrow()
+                .text()
+                .then((x) => x.trim())
+              log.info("resolved path", { arg, resolved })
+              if (resolved) {
+                const normalized =
+                  process.platform === "win32" && resolved.match(/^\/[a-z]\//)
+                    ? resolved.replace(/^\/([a-z])\//, (_, drive) => `${drive.toUpperCase()}:\\`).replace(/\//g, "\\")
+                    : resolved
+                if (!Instance.containsPath(normalized)) {
+                  const dir = (await Filesystem.isDir(normalized)) ? normalized : path.dirname(normalized)
+                  directories.add(dir)
+                }
               }
             }
           }
-        }
 
-        // cd covered by above check
-        if (command.length && command[0] !== "cd") {
-          patterns.add(commandText)
-          always.add(BashArity.prefix(command).join(" ") + " *")
+          if (command.length && command[0] !== "cd") {
+            patterns.add(commandText)
+            always.add(BashArity.prefix(command).join(" ") + " *")
+          }
+        }
+      } else {
+        // Non-bash shell (cmd.exe, PowerShell) — use raw command for permission checks
+        const trimmed = params.command.trim()
+        if (trimmed) {
+          patterns.add(trimmed)
+          const first = trimmed.split(/\s+/)[0]
+          if (first) always.add(first + " *")
         }
       }
 
@@ -185,7 +213,15 @@ export const BashTool = Tool.define("bash", async () => {
         },
       })
 
+      let binaryDetected = false
       const append = (chunk: Buffer) => {
+        if (isBinaryBuffer(chunk)) {
+          if (!binaryDetected) {
+            binaryDetected = true
+            output += "\n[binary output detected and stripped — " + chunk.length + " bytes]\n"
+          }
+          return
+        }
         output += chunk.toString()
         ctx.metadata({
           metadata: {

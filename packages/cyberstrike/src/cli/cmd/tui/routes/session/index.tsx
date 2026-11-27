@@ -81,7 +81,7 @@ import { Global } from "@/global"
 import { PermissionPrompt } from "./permission"
 import { QuestionPrompt } from "./question"
 import { DialogExportOptions } from "../../ui/dialog-export-options"
-import { formatTranscript } from "../../util/transcript"
+import { formatTranscript, type ChildSession } from "../../util/transcript"
 import { UI } from "@/cli/ui.ts"
 
 addDefaultParsers(parsers.parsers)
@@ -169,7 +169,7 @@ export function Session() {
   const contentWidth = createMemo(() => dimensions().width - (sidebarVisible() ? 42 : 0) - 4)
 
   const scrollAcceleration = createMemo(() => {
-    const tui = sync.data.config.tui
+    const tui = (sync.data.config as any).tui
     if (tui?.scroll_acceleration?.enabled) {
       return new MacOSScrollAccel()
     }
@@ -548,8 +548,25 @@ export function Session() {
       },
     },
     {
+      title: "Generate vulnerability poster",
+      value: "session.poster",
+      category: "Session",
+      slash: {
+        name: "poster",
+      },
+      onSelect: (dialog) => {
+        const list = sync.data.vulnerability[route.sessionID] ?? []
+        if (list.length === 0) {
+          toast.show({ message: "No vulnerabilities found", variant: "info" })
+          dialog.clear()
+          return
+        }
+        dialog.replace(() => <DialogVulnerability sessionID={route.sessionID} />)
+      },
+    },
+    {
       title: "View web context",
-      value: "session.web.context",
+      value: "session.web",
       category: "Session",
       slash: {
         name: "web",
@@ -572,12 +589,11 @@ export function Session() {
       },
     },
     {
-      title: "Generate report",
+      title: "Generate security report",
       value: "session.report",
       category: "Session",
       slash: {
         name: "report",
-        aliases: ["export"],
       },
       onSelect: (dialog) => {
         dialog.replace(() => (
@@ -586,7 +602,7 @@ export function Session() {
             onGenerate={() => {
               prompt.set({
                 input:
-                  "Generate final report with generate_report tool. Fill all AI sections and save to .cyberstrike/reports/",
+                  "Call the generate_report tool. It has already SAVED the full report — with every finding embedded — to .cyberstrike/reports/. Open that saved file and fill ONLY the `<!-- AI: ... -->` placeholders (Executive Summary, Risk Assessment, Remediation Priorities). Do NOT remove, rewrite, or re-order the findings.",
                 parts: [],
               })
             }}
@@ -704,7 +720,7 @@ export function Session() {
     },
     {
       title: showTimestamps() ? "Hide timestamps" : "Show timestamps",
-      value: "session.toggle.timestamps",
+      value: "view.timestamps",
       category: "Session",
       slash: {
         name: "timestamps",
@@ -717,7 +733,7 @@ export function Session() {
     },
     {
       title: showThinking() ? "Hide thinking" : "Show thinking",
-      value: "session.toggle.thinking",
+      value: "view.thinking",
       keybind: "display_thinking",
       category: "Session",
       slash: {
@@ -956,6 +972,7 @@ export function Session() {
               thinking: showThinking(),
               toolDetails: showDetails(),
               assistantMetadata: showAssistantMetadata(),
+              includeChildren: false,
             },
           )
           await Clipboard.copy(transcript)
@@ -988,10 +1005,29 @@ export function Session() {
             showThinking(),
             showDetails(),
             showAssistantMetadata(),
+            true,
             false,
           )
 
           if (options === null) return
+
+          let childSessions: ChildSession[] | undefined
+          if (options.includeChildren) {
+            const descendants = collectDescendants(sessionData.id, sync.data.session)
+            await Promise.all(descendants.map((s) => sync.session.sync(s.id)))
+            childSessions = descendants.map((c) => ({
+              session: {
+                id: c.id,
+                title: c.title ?? c.id.slice(0, 8),
+                parentID: c.parentID,
+                time: { created: c.time.created, updated: c.time.updated },
+              },
+              messages: (sync.data.message[c.id] ?? []).map((msg) => ({
+                info: msg,
+                parts: sync.data.part[msg.id] ?? [],
+              })),
+            }))
+          }
 
           const transcript = formatTranscript(
             sessionData,
@@ -1000,7 +1036,9 @@ export function Session() {
               thinking: options.thinking,
               toolDetails: options.toolDetails,
               assistantMetadata: options.assistantMetadata,
+              includeChildren: options.includeChildren,
             },
+            childSessions,
           )
 
           if (options.openWithoutSaving) {
@@ -1063,6 +1101,45 @@ export function Session() {
             sessionID: parentID,
           })
         }
+        dialog.clear()
+      },
+    },
+    ...Array.from({ length: 9 }, (_, i) => ({
+      title: `Switch to pinned session ${i + 1}`,
+      value: `session.quick_switch.${i + 1}`,
+      keybind: `session_quick_switch_${i + 1}` as any,
+      category: "Session",
+      hidden: true,
+      onSelect: (dialog: ReturnType<typeof useDialog>) => {
+        const id = local.session.slot(i + 1)
+        if (id) {
+          navigate({ type: "session", sessionID: id })
+        } else {
+          toast.show({
+            variant: "info",
+            message: `No session pinned to slot ${i + 1}`,
+            duration: 2000,
+          })
+        }
+        dialog.clear()
+      },
+    })),
+    {
+      title: "Pin/unpin current session",
+      value: "session.pin.toggle",
+      keybind: "session_pin_toggle",
+      category: "Session",
+      slash: {
+        name: "pin",
+      },
+      onSelect: (dialog) => {
+        local.session.togglePin(route.sessionID)
+        const pinned = local.session.isPinned(route.sessionID)
+        toast.show({
+          variant: "success",
+          message: pinned ? `Session pinned to slot ${local.session.pinned().length}` : "Session unpinned",
+          duration: 2000,
+        })
         dialog.clear()
       },
     },
@@ -2082,7 +2159,7 @@ function Edit(props: ToolProps<typeof EditTool>) {
   const { theme, syntax } = useTheme()
 
   const view = createMemo(() => {
-    const diffStyle = ctx.sync.data.config.tui?.diff_style
+    const diffStyle = (ctx.sync.data.config as any).tui?.diff_style
     if (diffStyle === "stacked") return "unified"
     // Default to "auto" behavior
     return ctx.width > 120 ? "split" : "unified"
@@ -2153,7 +2230,7 @@ function ApplyPatch(props: ToolProps<typeof ApplyPatchTool>) {
   const files = createMemo(() => props.metadata.files ?? [])
 
   const view = createMemo(() => {
-    const diffStyle = ctx.sync.data.config.tui?.diff_style
+    const diffStyle = (ctx.sync.data.config as any).tui?.diff_style
     if (diffStyle === "stacked") return "unified"
     return ctx.width > 120 ? "split" : "unified"
   })
@@ -2281,6 +2358,18 @@ function Skill(props: ToolProps<typeof SkillTool>) {
       Skill "{props.input.name}"
     </InlineTool>
   )
+}
+
+function collectDescendants<T extends { id: string; parentID?: string }>(rootID: string, sessions: T[]): T[] {
+  const result: T[] = []
+  const queue = [rootID]
+  while (queue.length) {
+    const id = queue.shift()!
+    const kids = sessions.filter((s) => s.parentID === id && s.id !== rootID)
+    result.push(...kids)
+    queue.push(...kids.map((s) => s.id))
+  }
+  return result
 }
 
 function normalizePath(input?: string) {
